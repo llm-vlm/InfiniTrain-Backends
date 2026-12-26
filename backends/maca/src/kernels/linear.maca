@@ -1,0 +1,580 @@
+#include <algorithm>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <numeric>
+#include <vector>
+
+#include <cub/block/block_reduce.cuh>
+
+#include "infini_train/include/autograd/linear.h"
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/tensor.h"
+
+#include "common/common_maca.h"
+#include "common/kernel_helper.cuh"
+#include "kernels/common/gemm.h"
+#include "runtime/maca_dispatch.h"
+#include "runtime/maca_runtime_common.h"
+
+namespace infini_train::kernels::maca {
+namespace {
+
+constexpr int kThreads = 256;
+
+int Blocks(int64_t count) { return static_cast<int>(std::min<int64_t>((count + kThreads - 1) / kThreads, 65535)); }
+
+// Pack only matrix elements, preserving the caller's padding and broadcast strides.
+template <typename Src, typename Dst>
+__global__ void CopyMatrix(const Src *src, Dst *dst, int rows, int cols, int src_ld, int dst_ld, int64_t src_stride,
+                           int64_t dst_stride, int64_t count) {
+    const int64_t matrix_size = static_cast<int64_t>(rows) * cols;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < count;
+         idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int64_t batch = idx / matrix_size;
+        const int64_t element = idx % matrix_size;
+        const int64_t row = element % rows;
+        const int64_t col = element / rows;
+        dst[batch * dst_stride + col * dst_ld + row] = static_cast<Dst>(src[batch * src_stride + col * src_ld + row]);
+    }
+}
+
+__global__ void ScaleOutput(float *output, int rows, int cols, int ld, int64_t stride, int64_t count, double beta) {
+    const int64_t matrix_size = static_cast<int64_t>(rows) * cols;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < count;
+         idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int64_t batch = idx / matrix_size;
+        const int64_t element = idx % matrix_size;
+        const int64_t offset = batch * stride + (element / rows) * ld + element % rows;
+        output[offset] = beta == 0.0 ? 0.0f : static_cast<float>(beta * static_cast<double>(output[offset]));
+    }
+}
+
+} // namespace
+
+void GemmFp64Accum(Device device, GemmParams params, mcblasHandle_t blas_handle) {
+    CHECK_GE(params.m, 0);
+    CHECK_GE(params.n, 0);
+    CHECK_GE(params.k, 0);
+    CHECK_GE(params.batch_count, 0);
+    if (params.m == 0 || params.n == 0 || params.batch_count == 0) {
+        return;
+    }
+
+    mcStream_t stream = nullptr;
+    MCBLAS_CHECK(mcblasGetStream(blas_handle, &stream));
+    const int64_t c_size = static_cast<int64_t>(params.m) * params.n;
+    const int64_t c_count = c_size * params.batch_count;
+    const double alpha = params.alpha;
+    const double beta = params.beta;
+    if (params.k == 0 || alpha == 0.0) {
+        ScaleOutput<<<Blocks(c_count), kThreads, 0, stream>>>(static_cast<float *>(params.C), params.m, params.n,
+                                                              params.ldc, params.stride_c, c_count, beta);
+        MACA_CHECK(mcGetLastError());
+        return;
+    }
+
+    const bool transpose_a = params.trans_a == GemmTranspose::kTranspose;
+    const bool transpose_b = params.trans_b == GemmTranspose::kTranspose;
+    const int a_rows = transpose_a ? params.k : params.m;
+    const int a_cols = transpose_a ? params.m : params.k;
+    const int b_rows = transpose_b ? params.n : params.k;
+    const int b_cols = transpose_b ? params.k : params.n;
+    const int64_t a_size = static_cast<int64_t>(a_rows) * a_cols;
+    const int64_t b_size = static_cast<int64_t>(b_rows) * b_cols;
+    const int64_t a_count = a_size * params.batch_count;
+    const int64_t b_count = b_size * params.batch_count;
+
+    // mcBLAS does not support FP32 A/B/C with COMPUTE_64F. Convert exact FP32
+    // values to double, perform the full GEMM in double, then round C once.
+    Tensor a64({params.batch_count, a_cols, a_rows}, DataType::kFLOAT64, device);
+    Tensor b64({params.batch_count, b_cols, b_rows}, DataType::kFLOAT64, device);
+    Tensor c64({params.batch_count, params.n, params.m}, DataType::kFLOAT64, device);
+    auto *a = static_cast<double *>(a64.DataPtr());
+    auto *b = static_cast<double *>(b64.DataPtr());
+    auto *c = static_cast<double *>(c64.DataPtr());
+
+    CopyMatrix<<<Blocks(a_count), kThreads, 0, stream>>>(static_cast<const float *>(params.A), a, a_rows, a_cols,
+                                                         params.lda, a_rows, params.stride_a, a_size, a_count);
+    MACA_CHECK(mcGetLastError());
+    CopyMatrix<<<Blocks(b_count), kThreads, 0, stream>>>(static_cast<const float *>(params.B), b, b_rows, b_cols,
+                                                         params.ldb, b_rows, params.stride_b, b_size, b_count);
+    MACA_CHECK(mcGetLastError());
+    if (beta != 0.0) {
+        CopyMatrix<<<Blocks(c_count), kThreads, 0, stream>>>(static_cast<const float *>(params.C), c, params.m,
+                                                             params.n, params.ldc, params.m, params.stride_c, c_size,
+                                                             c_count);
+        MACA_CHECK(mcGetLastError());
+    }
+
+    const auto trans_a = transpose_a ? MCBLAS_OP_T : MCBLAS_OP_N;
+    const auto trans_b = transpose_b ? MCBLAS_OP_T : MCBLAS_OP_N;
+    if (params.batch_count == 1) {
+        MCBLAS_CHECK(mcblasDgemm(blas_handle, trans_a, trans_b, params.m, params.n, params.k, &alpha, a, a_rows, b,
+                                 b_rows, &beta, c, params.m));
+    } else {
+        MCBLAS_CHECK(mcblasDgemmStridedBatched(blas_handle, trans_a, trans_b, params.m, params.n, params.k, &alpha, a,
+                                               a_rows, a_size, b, b_rows, b_size, &beta, c, params.m, c_size,
+                                               params.batch_count));
+    }
+
+    CopyMatrix<<<Blocks(c_count), kThreads, 0, stream>>>(c, static_cast<float *>(params.C), params.m, params.n,
+                                                         params.m, params.ldc, c_size, params.stride_c, c_count);
+    MACA_CHECK(mcGetLastError());
+}
+
+std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &other) {
+    /*
+     output[*, m, n] = input[*, m, k] * other[*, k, n]
+     */
+    const auto &input_dims = input->Dims();
+    const auto &other_dims = other->Dims();
+
+    CHECK_GE(input_dims.size(), 2);
+    CHECK_GE(other_dims.size(), 2);
+    CHECK_EQ(input_dims.size(), other_dims.size());
+
+    const int64_t m = input_dims[input_dims.size() - 2];
+    const int64_t k = input_dims[input_dims.size() - 1];
+    CHECK_EQ(k, other_dims[other_dims.size() - 2]);
+    const int64_t n = other_dims[other_dims.size() - 1];
+
+    const int64_t bs
+        = std::accumulate(input_dims.rbegin() + 2, input_dims.rend(), int64_t{1}, std::multiplies<int64_t>{});
+    for (int64_t i = 0; i < input_dims.size() - 2; ++i) {
+        CHECK_EQ(input_dims[i], other_dims[i]) << "Batch dims must match";
+    }
+
+    auto dtype = input->Dtype();
+    std::vector<int64_t> output_dims = input_dims;
+    output_dims[output_dims.size() - 1] = n;
+    auto output = std::make_shared<Tensor>(output_dims, dtype, input->GetDevice());
+
+    auto device = input->GetDevice();
+    // mcBLAS is column-major.
+    // output = input * other --> output.T = other.T * input.T
+    // C = A * B ==> output.T[*, n, m] = other.T[*, n, k] * input.T[*, k, m]
+    // C = output.T[*, n, m]
+    // A = other.T[*, n, k]
+    // B = input.T[*, k, m]
+    Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
+                                      GemmParams{
+                                          .trans_a = GemmTranspose::kNoTranspose,
+                                          .trans_b = GemmTranspose::kNoTranspose,
+                                          .m = static_cast<int>(n),
+                                          .n = static_cast<int>(m),
+                                          .k = static_cast<int>(k),
+                                          .A = other->DataPtr(),
+                                          .lda = static_cast<int>(n),
+                                          .B = input->DataPtr(),
+                                          .ldb = static_cast<int>(k),
+                                          .C = output->DataPtr(),
+                                          .ldc = static_cast<int>(n),
+                                          .alpha = 1.0f,
+                                          .beta = 0.0f,
+                                          .batch_count = static_cast<int>(bs),
+                                          .stride_a = bs > 1 ? n * k : 0,
+                                          .stride_b = bs > 1 ? k * m : 0,
+                                          .stride_c = bs > 1 ? m * n : 0,
+                                          .input_dtype = dtype,
+                                          .output_dtype = dtype,
+                                      });
+
+    return output;
+}
+
+std::shared_ptr<Tensor> MatmulBackwardInput(const std::shared_ptr<Tensor> &other,
+                                            const std::shared_ptr<Tensor> &grad_output,
+                                            const std::vector<int64_t> &input_dims) {
+    /*
+       grad_input[*, m, k] = grad_output[*, m, n] * other[*, k, n]^T
+    */
+
+    const auto &other_dims = other->Dims();
+    const auto &grad_output_dims = grad_output->Dims();
+
+    CHECK_GE(other_dims.size(), 2);
+    CHECK_EQ(other_dims.size(), grad_output_dims.size());
+
+    const int64_t m = grad_output_dims[grad_output_dims.size() - 2];
+    const int64_t k = other_dims[other_dims.size() - 2];
+    const int64_t n = other_dims[other_dims.size() - 1];
+    CHECK_EQ(n, grad_output_dims[grad_output_dims.size() - 1]);
+
+    const int64_t bs = std::accumulate(grad_output_dims.rbegin() + 2, grad_output_dims.rend(), int64_t{1},
+                                       std::multiplies<int64_t>{});
+    for (int64_t i = 0; i < static_cast<int64_t>(grad_output_dims.size()) - 2; ++i) {
+        CHECK_EQ(grad_output_dims[i], other_dims[i]) << "Batch dims must match";
+    }
+
+    auto compute_dtype = other->Dtype();
+    auto grad_output_dtype = grad_output->Dtype();
+    auto grad_output_promoted
+        = grad_output_dtype == compute_dtype ? grad_output : std::make_shared<Tensor>(grad_output->To(compute_dtype));
+
+    // FIXME(cx): output dtype promotion is a temporary hack; revisit when autograd/autocast is fixed.
+    auto output_dtype = (compute_dtype == DataType::kBFLOAT16) ? DataType::kFLOAT32 : compute_dtype;
+    auto grad_input = std::make_shared<Tensor>(input_dims, output_dtype, grad_output->GetDevice());
+
+    auto device = grad_output->GetDevice();
+    Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
+                                      GemmParams{
+                                          .trans_a = GemmTranspose::kTranspose,
+                                          .trans_b = GemmTranspose::kNoTranspose,
+                                          .m = static_cast<int>(k),
+                                          .n = static_cast<int>(m),
+                                          .k = static_cast<int>(n),
+                                          .A = other->DataPtr(),
+                                          .lda = static_cast<int>(n),
+                                          .B = grad_output_promoted->DataPtr(),
+                                          .ldb = static_cast<int>(n),
+                                          .C = grad_input->DataPtr(),
+                                          .ldc = static_cast<int>(k),
+                                          .alpha = 1.0f,
+                                          .beta = 0.0f,
+                                          .batch_count = static_cast<int>(bs),
+                                          .stride_a = bs > 1 ? k * n : 0,
+                                          .stride_b = bs > 1 ? n * m : 0,
+                                          .stride_c = bs > 1 ? m * k : 0,
+                                          .input_dtype = compute_dtype,
+                                          .output_dtype = output_dtype,
+                                      });
+
+    return grad_input;
+}
+
+std::shared_ptr<Tensor> MatmulBackwardOther(const std::shared_ptr<Tensor> &input,
+                                            const std::shared_ptr<Tensor> &grad_output,
+                                            const std::vector<int64_t> &other_dims) {
+    /*
+       grad_other[*, k, n] = input[*, m, k]^T * grad_output[*, m, n]
+    */
+
+    const auto &input_dims = input->Dims();
+    const auto &grad_output_dims = grad_output->Dims();
+
+    CHECK_GE(input_dims.size(), 2);
+    CHECK_EQ(input_dims.size(), grad_output_dims.size());
+
+    const int64_t m = input_dims[input_dims.size() - 2];
+    const int64_t k = input_dims[input_dims.size() - 1];
+    const int64_t n = grad_output_dims[grad_output_dims.size() - 1];
+    CHECK_EQ(m, grad_output_dims[grad_output_dims.size() - 2]);
+    CHECK_EQ(k, other_dims[other_dims.size() - 2]);
+
+    const int64_t bs
+        = std::accumulate(input_dims.rbegin() + 2, input_dims.rend(), int64_t{1}, std::multiplies<int64_t>{});
+    for (int64_t i = 0; i < static_cast<int64_t>(input_dims.size()) - 2; ++i) {
+        CHECK_EQ(input_dims[i], grad_output_dims[i]) << "Batch dims must match";
+        CHECK_EQ(input_dims[i], other_dims[i]) << "Batch dims must match";
+    }
+
+    auto compute_dtype = input->Dtype();
+    auto grad_output_dtype = grad_output->Dtype();
+    auto grad_output_promoted
+        = grad_output_dtype == compute_dtype ? grad_output : std::make_shared<Tensor>(grad_output->To(compute_dtype));
+
+    // FIXME(cx): output dtype promotion is a temporary hack; revisit when autograd/autocast is fixed.
+    auto output_dtype = (compute_dtype == DataType::kBFLOAT16) ? DataType::kFLOAT32 : compute_dtype;
+    auto grad_other = std::make_shared<Tensor>(other_dims, output_dtype, grad_output->GetDevice());
+
+    auto device = grad_output->GetDevice();
+    Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
+                                      GemmParams{
+                                          .trans_a = GemmTranspose::kNoTranspose,
+                                          .trans_b = GemmTranspose::kTranspose,
+                                          .m = static_cast<int>(n),
+                                          .n = static_cast<int>(k),
+                                          .k = static_cast<int>(m),
+                                          .A = grad_output_promoted->DataPtr(),
+                                          .lda = static_cast<int>(n),
+                                          .B = input->DataPtr(),
+                                          .ldb = static_cast<int>(k),
+                                          .C = grad_other->DataPtr(),
+                                          .ldc = static_cast<int>(n),
+                                          .alpha = 1.0f,
+                                          .beta = 0.0f,
+                                          .batch_count = static_cast<int>(bs),
+                                          .stride_a = bs > 1 ? n * m : 0,
+                                          .stride_b = bs > 1 ? k * m : 0,
+                                          .stride_c = bs > 1 ? n * k : 0,
+                                          .input_dtype = compute_dtype,
+                                          .output_dtype = output_dtype,
+                                      });
+
+    return grad_other;
+}
+
+template <typename T> __global__ void BiasCopyKernel(T *output, const T *bias, int bs, int out_features) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= bs * out_features) {
+        return;
+    }
+    int j = idx % out_features;
+    output[idx] = bias[j];
+}
+
+std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &weight,
+                                      bool transpose, const std::shared_ptr<Tensor> &bias) {
+
+    /*
+        !transpose: output = input * weight + bias
+        output[*, out_features] = input[*, in_features] * weight[in_features, out_features] + bias[out_features]
+
+        transpose:  output = input * weight^T + bias
+        output[*, out_features] = input[*, in_features] * weight[out_features, in_features]^T + bias[out_features]
+    */
+
+    const auto &input_dims = input->Dims();
+    CHECK_GE(input_dims.size(), 2);
+    const int64_t bs
+        = std::accumulate(input_dims.rbegin() + 1, input_dims.rend(), int64_t{1}, std::multiplies<int64_t>{});
+    const int64_t in_features = *input_dims.rbegin();
+
+    const auto &weight_dims = weight->Dims();
+    CHECK_EQ(weight_dims.size(), 2);
+    CHECK_EQ(in_features, weight_dims[transpose ? 1 : 0]);
+
+    // mcBLAS computes the equivalent column-major product:
+    // C = alpha * op(B) * op(A) + beta * C
+    // Dimensions:
+    //   input:  (bs, in_features)
+    //   weight: (in_features, out_features) or (out_features, in_features) if transposed
+    //   output: (bs, out_features)
+    const int64_t out_features = weight_dims[transpose ? 0 : 1];
+
+    auto dtype = input->Dtype();
+    auto output_dims = input_dims;
+    *output_dims.rbegin() = out_features;
+    auto output = std::make_shared<Tensor>(output_dims, dtype, input->GetDevice());
+
+    auto device = input->GetDevice();
+    const auto &maca_stream = dynamic_cast<infini_train::core::maca::MacaStream *>(
+                                  infini_train::core::GetDeviceGuardImpl(device.type())->GetStream(device))
+                                  ->maca_stream();
+
+    const float beta = bias ? 1.0f : 0.0f;
+    if (bias) {
+        CHECK_EQ(bias->Dims().size(), 1);
+        CHECK_EQ(bias->Dims()[0], out_features);
+        int threads_per_block = 256;
+        int num_blocks = (bs * out_features + threads_per_block - 1) / threads_per_block;
+
+        core::maca::DispatchMacaFunc<DataType::kFLOAT32, DataType::kBFLOAT16>(
+            dtype,
+            [=]<typename T>() {
+                BiasCopyKernel<<<num_blocks, threads_per_block, 0, maca_stream>>>(
+                    static_cast<T *>(output->DataPtr()), static_cast<const T *>(bias->DataPtr()), bs, out_features);
+            },
+            "MACA LinearForward");
+    }
+
+    // - if a is transposed:
+    // weight is [out_features, in_features] here
+    // output = input * weight.T --> output.T = weight * input.T
+    // C = output.T[out_features, bs]
+    // A = weight.T[in_features, out_features]
+    // B = input.T[in_features, bs]
+    //
+    // - if a is not transposed:
+    // output = input * weight --> output.T =  weight.T * input.T
+    // C = output.T[out_features, bs]
+    // A = weight.T[out_features, in_features]
+    // B = input.T[in_features, bs]
+    Dispatcher::Instance().Call<void>(
+        {device.type(), "Gemm"}, device,
+        GemmParams{
+            .trans_a = transpose ? GemmTranspose::kTranspose : GemmTranspose::kNoTranspose,
+            .trans_b = GemmTranspose::kNoTranspose,
+            .m = static_cast<int>(out_features),
+            .n = static_cast<int>(bs),
+            .k = static_cast<int>(in_features),
+            .A = weight->DataPtr(),
+            .lda = static_cast<int>(transpose ? in_features : out_features),
+            .B = input->DataPtr(),
+            .ldb = static_cast<int>(in_features),
+            .C = output->DataPtr(),
+            .ldc = static_cast<int>(out_features),
+            .alpha = 1.0f,
+            .beta = beta,
+            .batch_count = 1,
+            .input_dtype = dtype,
+            .output_dtype = dtype,
+        });
+
+    return output;
+}
+
+template <int BLOCK_SIZE, typename TIn, typename TOut>
+__global__ void ReduceRowsKernel(const TIn *__restrict__ input, TOut *__restrict__ output, int64_t num_rows,
+                                 int64_t num_cols) {
+    using BlockReduce = cub::BlockReduce<float, BLOCK_SIZE>;
+    __shared__ typename BlockReduce::TempStorage temp_storage;
+
+    const int64_t col = blockIdx.x;
+    float sum = 0.0f;
+
+    for (int64_t row = threadIdx.x; row < num_rows; row += blockDim.x) {
+        sum += common::maca::Cast<float>(input[row * num_cols + col]);
+    }
+
+    float reduced = BlockReduce(temp_storage).Sum(sum);
+
+    if (threadIdx.x == 0) {
+        output[col] = common::maca::Cast<TOut>(reduced);
+    }
+}
+
+std::shared_ptr<Tensor> LinearBackwardInput(const std::shared_ptr<Tensor> &weight,
+                                            const std::shared_ptr<Tensor> &grad_output, bool transpose,
+                                            int64_t in_features, int64_t out_features,
+                                            const std::vector<int64_t> &input_dims) {
+    CHECK_GE(input_dims.size(), 2);
+    const int64_t bs
+        = std::accumulate(input_dims.rbegin() + 1, input_dims.rend(), int64_t{1}, std::multiplies<int64_t>{});
+
+    auto compute_dtype = weight->Dtype();
+    auto grad_output_dtype = grad_output->Dtype();
+
+    auto grad_output_promoted
+        = grad_output_dtype == compute_dtype ? grad_output : std::make_shared<Tensor>(grad_output->To(compute_dtype));
+
+    // FIXME(cx): output dtype promotion is a temporary hack; revisit when autograd/autocast is fixed.
+    auto output_dtype = (compute_dtype == DataType::kBFLOAT16) ? DataType::kFLOAT32 : compute_dtype;
+    auto grad_input = std::make_shared<Tensor>(input_dims, output_dtype, grad_output->GetDevice());
+
+    // d_input = d_output * weight (transposed weight layout) or d_output * weight.T.
+    auto device = grad_output->GetDevice();
+    Dispatcher::Instance().Call<void>(
+        {device.type(), "Gemm"}, device,
+        GemmParams{
+            .trans_a = transpose ? GemmTranspose::kNoTranspose : GemmTranspose::kTranspose,
+            .trans_b = GemmTranspose::kNoTranspose,
+            .m = static_cast<int>(in_features),
+            .n = static_cast<int>(bs),
+            .k = static_cast<int>(out_features),
+            .A = weight->DataPtr(),
+            .lda = static_cast<int>(transpose ? in_features : out_features),
+            .B = grad_output_promoted->DataPtr(),
+            .ldb = static_cast<int>(out_features),
+            .C = grad_input->DataPtr(),
+            .ldc = static_cast<int>(in_features),
+            .alpha = 1.0f,
+            .beta = 0.0f,
+            .batch_count = 1,
+            .input_dtype = compute_dtype,
+            .output_dtype = output_dtype,
+        });
+
+    return grad_input;
+}
+
+std::shared_ptr<Tensor> LinearBackwardWeight(const std::shared_ptr<Tensor> &input,
+                                             const std::shared_ptr<Tensor> &grad_output, bool transpose,
+                                             int64_t in_features, int64_t out_features) {
+    const auto &grad_output_dims = grad_output->Dims();
+    CHECK_GE(grad_output_dims.size(), 2);
+    const int64_t bs = std::accumulate(grad_output_dims.rbegin() + 1, grad_output_dims.rend(), int64_t{1},
+                                       std::multiplies<int64_t>{});
+
+    auto compute_dtype = input->Dtype();
+    auto grad_output_dtype = grad_output->Dtype();
+    auto grad_output_promoted
+        = grad_output_dtype == compute_dtype ? grad_output : std::make_shared<Tensor>(grad_output->To(compute_dtype));
+
+    // FIXME(cx): output dtype promotion is a temporary hack; revisit when autograd/autocast is fixed.
+    auto output_dtype = (compute_dtype == DataType::kBFLOAT16) ? DataType::kFLOAT32 : compute_dtype;
+    const std::vector<int64_t> weight_dims
+        = transpose ? std::vector<int64_t>{out_features, in_features} : std::vector<int64_t>{in_features, out_features};
+    auto grad_weight = std::make_shared<Tensor>(weight_dims, output_dtype, grad_output->GetDevice());
+
+    auto device = grad_output->GetDevice();
+    const int m = transpose ? in_features : out_features;
+    const int n = transpose ? out_features : in_features;
+    const void *a = transpose ? input->DataPtr() : grad_output_promoted->DataPtr();
+    const void *b = transpose ? grad_output_promoted->DataPtr() : input->DataPtr();
+    const int lda = transpose ? in_features : out_features;
+    const int ldb = transpose ? out_features : in_features;
+    const int ldc = transpose ? in_features : out_features;
+
+    Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
+                                      GemmParams{
+                                          .trans_a = GemmTranspose::kNoTranspose,
+                                          .trans_b = GemmTranspose::kTranspose,
+                                          .m = m,
+                                          .n = n,
+                                          .k = static_cast<int>(bs),
+                                          .A = a,
+                                          .lda = lda,
+                                          .B = b,
+                                          .ldb = ldb,
+                                          .C = grad_weight->DataPtr(),
+                                          .ldc = ldc,
+                                          .alpha = 1.0f,
+                                          .beta = 0.0f,
+                                          .batch_count = 1,
+                                          .input_dtype = compute_dtype,
+                                          .output_dtype = output_dtype,
+                                      });
+
+    return grad_weight;
+}
+
+std::shared_ptr<Tensor> LinearBackwardBias(const std::shared_ptr<Tensor> &grad_output, int64_t out_features) {
+    const auto &dims = grad_output->Dims();
+    CHECK_GE(dims.size(), 2);
+    CHECK_EQ(dims.back(), out_features);
+    const int64_t bs = std::accumulate(dims.rbegin() + 1, dims.rend(), int64_t{1}, std::multiplies<int64_t>{});
+
+    auto compute_dtype = grad_output->Dtype();
+    // FIXME(cx): output dtype promotion is a temporary hack; revisit when autograd/autocast is fixed.
+    auto output_dtype = (compute_dtype == DataType::kBFLOAT16) ? DataType::kFLOAT32 : compute_dtype;
+    auto grad_bias
+        = std::make_shared<Tensor>(std::vector<int64_t>{out_features}, output_dtype, grad_output->GetDevice());
+
+    auto device = grad_output->GetDevice();
+    const auto &maca_stream = dynamic_cast<infini_train::core::maca::MacaStream *>(
+                                  infini_train::core::GetDeviceGuardImpl(device.type())->GetStream(device))
+                                  ->maca_stream();
+
+    constexpr int BLOCK_SIZE = 256;
+    switch (compute_dtype) {
+        DISPATCH_CASE(WRAP({
+                          ReduceRowsKernel<BLOCK_SIZE><<<out_features, BLOCK_SIZE, 0, maca_stream>>>(
+                              static_cast<const float *>(grad_output->DataPtr()),
+                              static_cast<float *>(grad_bias->DataPtr()), bs, out_features);
+                      }),
+                      DataType::kFLOAT32)
+        DISPATCH_CASE(WRAP({
+                          ReduceRowsKernel<BLOCK_SIZE><<<out_features, BLOCK_SIZE, 0, maca_stream>>>(
+                              static_cast<const __maca_bfloat16 *>(grad_output->DataPtr()),
+                              static_cast<float *>(grad_bias->DataPtr()), bs, out_features);
+                      }),
+                      DataType::kBFLOAT16)
+    default:
+        LOG_UNSUPPORTED_DTYPE(compute_dtype, "MACA LinearBackwardBias");
+    }
+
+    return grad_bias;
+}
+} // namespace infini_train::kernels::maca
+
+namespace infini_train::kernels::maca {
+
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, MatmulForward,
+                infini_train::kernels::maca::MatmulForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, MatmulBackwardInput,
+                infini_train::kernels::maca::MatmulBackwardInput)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, MatmulBackwardOther,
+                infini_train::kernels::maca::MatmulBackwardOther)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, LinearForward,
+                infini_train::kernels::maca::LinearForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, LinearBackwardInput,
+                infini_train::kernels::maca::LinearBackwardInput)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, LinearBackwardWeight,
+                infini_train::kernels::maca::LinearBackwardWeight)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, LinearBackwardBias,
+                infini_train::kernels::maca::LinearBackwardBias)
+
+} // namespace infini_train::kernels::maca

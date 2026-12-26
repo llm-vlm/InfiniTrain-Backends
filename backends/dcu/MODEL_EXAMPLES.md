@@ -2,12 +2,14 @@
 
 ## 构建
 
-在 DCU 主机上按后端 README 配置 SDK 环境后运行：
+在 DCU 主机上按后端 README 准备框架、配置 SDK 环境，然后运行以下命令。
 
 ```bash
+export BUILD_DIR="${BUILD_DIR:-$PWD/build-dcu}"
 cmake -S . -B "$BUILD_DIR" \
   -DINFINITRAIN_BACKEND=hygon \
   -DDCU_PATH="$DTK_PATH" -DDCU_ARCH=gfx936 \
+  -DINFINITRAIN_STRICT_PIN=ON \
   -DINFINITRAIN_DCU_WITH_RCCL=ON \
   -DINFINITRAIN_BACKENDS_BUILD_EXAMPLES=ON \
   -DCMAKE_BUILD_TYPE=Release -DBUILD_TEST=ON

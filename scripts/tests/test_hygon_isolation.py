@@ -9,20 +9,11 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 PROVIDER = ROOT / "backends" / "dcu"
-SELECTOR = ROOT / "cmake" / "select_hygon_backend.cmake"
+SELECTOR = ROOT / "cmake" / "select_backend.cmake"
 PIN = "c90338ceb2dc528816bf78c422f1f5483f2be1ae"
 
 
 class HygonSourceBoundaryTests(unittest.TestCase):
-    def test_only_the_hygon_provider_is_shipped(self):
-        providers = sorted(
-            path.name
-            for path in (ROOT / "backends").iterdir()
-            if path.is_dir() and not path.name.startswith(".")
-        )
-        self.assertEqual(providers, ["dcu"])
-        self.assertFalse(PROVIDER.is_symlink())
-
     def test_framework_version_and_dependency_lock_agree(self):
         self.assertEqual(
             (ROOT / "third_party" / "InfiniTrain.version").read_text().strip(), PIN
@@ -34,8 +25,7 @@ class HygonSourceBoundaryTests(unittest.TestCase):
         self.assertEqual(lock["framework_commit"], PIN)
 
     def test_cmake_backend_paths_belong_to_the_selected_provider(self):
-        sources = [ROOT / "CMakeLists.txt", SELECTOR]
-        sources.extend(PROVIDER.rglob("CMakeLists.txt"))
+        sources = list(PROVIDER.rglob("CMakeLists.txt"))
         sources.extend((PROVIDER / "cmake").glob("*.cmake"))
         for path in sources:
             with self.subTest(path=path.relative_to(ROOT)):
@@ -272,7 +262,6 @@ class HygonCMakeSelectionTests(unittest.TestCase):
                 includes
                 + f"file(WRITE [==[{report.as_posix()}]==] "
                 + '"backend=${INFINITRAIN_BACKEND}\\n'
-                + "provider=${INFINITRAIN_PROVIDER_ID}\\n"
                 + 'directory=${INFINITRAIN_BACKEND_DIR}\\n")\n'
                 + f'file(WRITE [==[{reached.as_posix()}]==] "reached")\n',
                 encoding="utf-8",
@@ -300,13 +289,22 @@ class HygonCMakeSelectionTests(unittest.TestCase):
         completed, values, reached = self.select(value, **kwargs)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertTrue(reached)
-        self.assertEqual(values["provider"], "dcu")
+        self.assertEqual(values["backend"], "dcu")
         self.assertEqual(Path(values["directory"]).resolve(), PROVIDER.resolve())
-        self.assertIn(values["backend"].casefold(), {"hygon", "dcu"})
         return values
 
-    def test_default_selects_hygon_without_sdk_discovery(self):
-        self.assertEqual(self.assert_selected()["backend"].casefold(), "hygon")
+    def test_provider_is_required(self):
+        result, _, reached = self.select()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(reached)
+        self.assertIn("INFINITRAIN_BACKEND is required", result.stderr)
+
+    def test_maca_still_selects_its_own_provider(self):
+        result, values, reached = self.select("MACA")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(reached)
+        self.assertEqual(values["backend"], "maca")
+        self.assertEqual(Path(values["directory"]).resolve(), ROOT / "backends/maca")
 
     def test_both_public_names_select_the_same_provider(self):
         for name in ("hygon", "dcu"):

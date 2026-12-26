@@ -1,103 +1,120 @@
-# InfiniTrain Backends — Hygon DCU
+# InfiniTrain Backends
 
-English | [简体中文](README.zh-CN.md)
+**English** | [简体中文](README.zh-CN.md)
 
-This branch provides an out-of-tree Hygon DCU backend for [InfiniTrain](https://github.com/InfiniTensor/InfiniTrain). It keeps Hygon DTK/HIP integration, device runtime, kernels, and optional collective communication in this repository while using InfiniTrain through its `PrivateUse1` extension interface.
+[![Issues](https://img.shields.io/github/issues/InfiniTensor/InfiniTrain-Backends)](
+https://github.com/InfiniTensor/InfiniTrain-Backends/issues
+)
+[![PR](https://img.shields.io/github/issues-pr/InfiniTensor/InfiniTrain-Backends)](
+https://github.com/InfiniTensor/InfiniTrain-Backends/pulls
+)
+[![License](https://img.shields.io/github/license/InfiniTensor/InfiniTrain-Backends)](
+https://github.com/InfiniTensor/InfiniTrain-Backends/blob/master/LICENSE
+)
 
-The framework dependency is pinned to InfiniTrain **v0.7.0**, commit `c90338ceb2dc528816bf78c422f1f5483f2be1ae`. The Hygon provider is isolated under `backends/dcu`; this branch's build selector accepts `hygon` and the compatible legacy name `dcu`.
+InfiniTrain Backends provides out-of-tree accelerator backends for
+[InfiniTrain](https://github.com/InfiniTensor/InfiniTrain). It keeps
+vendor-specific SDK integration, runtime support, collective communication,
+and kernels outside the framework core while implementing InfiniTrain's
+`PrivateUse1` backend interfaces.
+
+Each provider is isolated under `backends/<provider>` and normally consumes the
+InfiniTrain submodule pinned to `v0.7.0`. One build tree selects one provider, and a
+process may register at most one provider for `DeviceType::kPrivateUse1`.
 
 ## Supported Backends
 
-| Backend | Runtime and libraries | Collectives | Model examples |
-| --- | --- | --- | --- |
-| Hygon DCU (BW series) | DTK, HIP, hipBLAS, hipCUB | RCCL (optional) | FM9G4B-V, GPT-2, LLaMA 3, Mixtral |
+| Backend | Runtime | Collectives | Model examples |
+| ------- | ------- | ----------- | -------------- |
+| [MACA](backends/maca/README.md) | MACA | MCCL (optional) | GPT-2, LLaMA 3, Mixtral |
+| [Hygon DCU](backends/dcu/README.md) (`hygon` / `dcu`) | HIP / DTK | RCCL (optional) | FM9G4B-V, GPT-2, LLaMA 3, TinyMixtral |
 
-The C++ training runtime does not link LibTorch. CMake requires Python 3.9 or later to verify the pinned sources. We recommend Python 3.10 or later for weight conversion and validation. Some conversions, reference runs, and optional multi-process launchers require PyTorch.
-
-The GPT-2 and LLaMA 3 real-checkpoint runs are documented with their matching FP32 reference losses. The Mixtral example runs TinyMixtral on one device or with data or expert parallelism. Full Mixtral-8x7B is outside this validation.
+The model sources normally come from the pinned InfiniTrain submodule. Each
+backend supplies the runtime, kernels, collective implementation, and build
+integration needed to run its supported examples on the corresponding
+accelerator. See the linked backend guides for setup and usage.
 
 ## Common Requirements
 
-- Linux
-- CMake 3.28 or newer
-- Git with submodule support, unless using a complete offline source bundle
-- Python 3.9 or newer for the pinned-source verification step
-- A C++20 compiler supplied by a compatible Hygon DTK installation (`hipcc`) with native `<format>` support (GCC 13+ when using libstdc++)
-- Hygon DTK HIP runtime, hipBLAS, hipCUB, and the CPU-side dependencies required by InfiniTrain
-- RCCL from the matching DTK installation for multi-GPU collective communication
+- **Linux**
+- **CMake**: 3.28 or newer
+- **Git** with submodule support
+- A **C++20** compiler and vendor SDK compatible with the selected backend
 
-The target machine must have a compatible Hygon DCU and driver/runtime. Install the SDK and model weights separately; they are not vendored in this repository. Detailed SDK setup and supported DTK combinations are in the [Hygon backend guide](backends/dcu/README.md).
+Additional dependencies and SDK setup are documented in each backend's guide.
 
 ## Build Options
 
+These options apply across backends. Provider-specific options are documented
+in the corresponding backend guide.
+
 | Option | Default | Description |
-| --- | --- | --- |
-| `INFINITRAIN_BACKEND` | `hygon` | Selects this branch's Hygon provider. `dcu` is accepted as a compatibility alias. |
-| `INFINITRAIN_SOURCE_DIR` | `third_party/InfiniTrain` | InfiniTrain source tree; it must match the pinned v0.7.0 commit and source snapshot. |
-| `INFINITRAIN_BACKENDS_BUILD_EXAMPLES` | `ON` for a top-level build | Builds the backend-enabled InfiniTrain examples. |
-| `BUILD_TEST` | `OFF` | Enables InfiniTrain and backend tests. |
-| `DCU_PATH` | `$DTK_PATH`, then `/opt/dtk` | Hygon DTK SDK root. |
-| `DCU_ARCH` | SDK/compiler default | HIP offload architecture, for example `gfx936` on BW1000. Set it explicitly when targeting a known device. |
-| `INFINITRAIN_DCU_WITH_RCCL` | `OFF` | Enables RCCL integration and multi-GPU communication tests. |
-| `INFINITRAIN_DCU_TEST_EIGHT_RANKS` | `OFF` | With tests and RCCL enabled, register single-process and multi-process checks on eight devices. |
-| `USE_CUDA` | `OFF` required | PrivateUse1 builds reject CUDA mode. Use a separate build directory for each provider/configuration. |
+| ------ | ------- | ----------- |
+| `INFINITRAIN_BACKEND` | Required | Provider selected from `backends/<provider>` |
+| `INFINITRAIN_SOURCE_DIR` | `third_party/InfiniTrain` | InfiniTrain source tree, normally the pinned submodule |
+| `INFINITRAIN_STRICT_PIN` | `OFF` | Verify the pinned framework and bundled sources for release or offline builds (Python 3.9+) |
+| `INFINITRAIN_BACKENDS_BUILD_EXAMPLES` | `ON` for a top-level build | Build provider-enabled InfiniTrain examples |
+| `BUILD_TEST` | `OFF` | Build InfiniTrain's unit tests and variants for the selected provider |
 
-The root CMake configuration selects `hipcc` and initializes the vendor SDK before enabling C++. When embedding this repository with `add_subdirectory()`, select the Hygon compiler in the parent project before its first `project(... LANGUAGES CXX)` call. See the backend guide for the complete SDK environment and CMake command.
+Use a separate build directory for each provider so compiler and SDK cache
+entries do not leak between them. Top-level builds enable backend examples by
+default.
 
-Run the following commands at the root of a checkout containing the Hygon provider. Set `DTK_PATH` to the installed DTK 26.04.1 directory first.
+For development against another InfiniTrain checkout, add
+`-DINFINITRAIN_SOURCE_DIR=/path/to/InfiniTrain` to the configure command. The
+selected checkout must implement the PrivateUse1 extension API expected by
+the backend.
 
-```bash
-bash scripts/bootstrap_infinitrain.sh
-
-: "${DTK_PATH:?Set DTK_PATH to the installed DTK 26.04.1 root}"
-export DTK_PATH
-export TMPDIR="$PWD/build-hygon-26.04.1/tmp"
-mkdir -p "$TMPDIR"
-unset CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH LD_LIBRARY_PATH CMAKE_PREFIX_PATH ROCM_PATH HIP_PATH HIP_CLANG_PATH
-source "${DTK_PATH}/env.sh"
-export HIP_CLANG_PATH="${DTK_PATH}/llvm/bin"
-cmake -S . -B build-hygon-26.04.1 \
-  -DINFINITRAIN_BACKEND=hygon \
-  -DDCU_PATH="$DTK_PATH" -DDCU_ARCH=gfx936 \
-  -DINFINITRAIN_DCU_WITH_RCCL=OFF \
-  -DINFINITRAIN_BACKENDS_BUILD_EXAMPLES=ON \
-  -DUSE_CUDA=OFF -DBUILD_TEST=ON \
-  -DCMAKE_BUILD_TYPE=Release
-cmake --build build-hygon-26.04.1 -j 8
-ctest --test-dir build-hygon-26.04.1 -L dcu --output-on-failure -j 1
-```
+PrivateUse1 providers require `USE_CUDA=OFF`; configuration fails rather than
+silently overriding an explicit `USE_CUDA=ON`. Unit tests for the selected
+provider use the PrivateUse1 device type and `PRIVATEUSE1/*` GTest prefix,
+independent of the provider's name.
 
 ## Architecture
 
 ```text
-cmake/select_hygon_backend.cmake   Hygon provider selection before project()
-backends/dcu/
-  cmake/                          DTK compiler and SDK setup
-  include/                        public backend registration interface
-  src/backend.cc                  PrivateUse1 backend registration
-  src/runtime/                    device, stream, event, and allocator integration
-  src/kernels/                    HIP and hipBLAS operators
-  src/ccl/                        optional RCCL integration
-  examples/                       FM9G4B-V code and upstream example adapters
-  scripts/                        weight conversion, data preparation, and run helpers
-  tests/                          DCU runtime and communication tests
-third_party/InfiniTrain/          pinned, unmodified InfiniTrain v0.7.0 source
+backends/<provider>/
+  README.md              provider setup and usage guide
+  cmake/                 compiler and vendor SDK setup before project()
+  include/               public provider API
+  src/backend.cc         provider metadata registration entry point
+  src/common/            provider-internal shared helpers
+  src/runtime/           device, stream, event, and allocator integration
+  src/kernels/           provider kernel implementations and registration
+  src/ccl/               optional collective communication integration
+  examples/              CMake adapters for upstream InfiniTrain examples
+  scripts/               provider model-run configuration and wrappers
+
+third_party/InfiniTrain/ framework source, normally a pinned git submodule
 ```
 
-The provider registers through `PrivateUse1` and exposes the runtime device name `dcu`. Hygon-specific code and dependencies stay under `backends/dcu`; the pinned InfiniTrain source remains a separate third-party dependency. One process can register only one `PrivateUse1` provider.
+The root build selects and includes
+`backends/<provider>/cmake/pre_project.cmake` before its first `project()` call.
+This lets each provider select its compiler and prepare SDK-specific dependency
+probes without adding vendor branches to the root `CMakeLists.txt`.
 
-## Validation
+When adding this repository as a third-party library with `add_subdirectory()`,
+select the compiler required by the provider in the parent project before
+enabling the C++ language. After setting up the vendor SDK environment, use
+the following order in the parent's `CMakeLists.txt`, replacing the compiler
+path and provider name:
 
-Release builds on BW1000 (gfx936) with DTK 26.04.1 passed 19 CTest targets with RCCL disabled and 24 with RCCL and eight-rank tests enabled.
+```cmake
+cmake_minimum_required(VERSION 3.28)
 
-| Model | Configuration | Result |
-|---|---|---|
-| FM9G4B-V | BF16, 20 steps each on one and eight devices | Maximum absolute loss errors against PyTorch of 0.040289 and 0.007164 with a 0.05 limit |
-| GPT-2 124M | Pretrained, FP32, one device | Absolute first-step loss error of 1.44e-6 |
-| LLaMA 3 8B Instruct | Pretrained, FP32, TP=2 | Absolute first-step loss error of 6.83e-6 |
-| TinyMixtral | 32 layers on one device, 2 layers with eight-way DDP and EP, three FP32 steps each | Forward results, gradients and updated weights passed the PyTorch checks |
+set(CMAKE_CXX_COMPILER "/path/to/vendor/compiler" CACHE FILEPATH "")
+set(INFINITRAIN_BACKEND "<provider>" CACHE STRING "")
 
-See the [hardware results and reproduction commands](backends/dcu/VALIDATION.md), [model training examples](backends/dcu/MODEL_EXAMPLES.md), and [provider guide](backends/dcu/README.md).
+project(MyTrainingApp LANGUAGES CXX)
+add_subdirectory(third_party/InfiniTrain-Backends)
+```
+
+CMake cannot replace a compiler after a language has been enabled.
+
+## Development checks
+
+See [formatting and static checks](scripts/README.md) for clang-format,
+clang-tidy and IWYU setup, scope and manual usage (in Chinese).
 
 ## License
 

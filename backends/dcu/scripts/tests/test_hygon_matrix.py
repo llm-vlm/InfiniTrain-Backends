@@ -9,7 +9,8 @@ import unittest
 from unittest.mock import patch
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
-    import run_hygon_matrix as runner
+    import run_hygon_matrix as adapter
+    from training import runner
 
 
 class MatrixTests(unittest.TestCase):
@@ -90,7 +91,7 @@ class MatrixTests(unittest.TestCase):
             self.process = process.return_value
             self.process.wait.return_value = code
             process.side_effect = launch
-            status = runner.main()
+            status = adapter.main()
             self.assertEqual(
                 probe.call_args_list[0].args[0][-1], str(self.root / "framework")
             )
@@ -113,15 +114,55 @@ class MatrixTests(unittest.TestCase):
         (self.manifest.parent / "model").unlink()
         self.assertEqual(self.invoke("--resume"), (1, 0))
         result = json.loads((self.out / "summary.json").read_text())
-        self.assertEqual(result["all_latest"], {"blocked": 1})
+        self.assertEqual(result["all_latest"]["run_status"], {"blocked": 1})
+        self.assertEqual(result["all_latest"]["alignment"], {"not_checked": 1})
+
+    def test_alignment_independent_of_execution_and_rechecked_on_resume(self):
+        self.assertEqual(self.invoke(), (0, 1))
+        result_path = self.out / "gpt2/basic/one/result.json"
+        report = json.loads(result_path.read_text())
+        self.assertEqual(report["run_status"], "passed")
+        self.assertEqual(report["alignment"]["status"], "not_checked")
+        baseline = self.root / "references/basic/gpt2_one.log"
+        baseline.parent.mkdir(parents=True)
+        for trace, expected in (
+            (None, "failed"),
+            ("step 1/2 | train loss 6\nstep 2/2 | train loss 5\n", "passed"),
+            ("step 1/2 | train loss 6.1\nstep 2/2 | train loss 5\n", "failed"),
+            ("step 1/2 | train loss 6\nstep 2/2 | train loss nan\n", "failed"),
+            ("step 1/2 | train loss 6\n", "failed"),
+        ):
+            with self.subTest(trace=trace):
+                if trace is not None:
+                    baseline.write_text(trace)
+                status, launches = self.invoke(
+                    "--resume", "--reference-dir", str(baseline.parents[1])
+                )
+                self.assertEqual(status, int(expected == "failed"))
+                self.assertEqual(launches, 0)
+                report = json.loads(result_path.read_text())
+                self.assertEqual(report["run_status"], "passed")
+                self.assertEqual(report["alignment"]["status"], expected)
+                summary = json.loads((self.out / "summary.json").read_text())
+                self.assertEqual(summary["all_latest"]["alignment"], {expected: 1})
+        self.assertEqual(self.invoke("--resume"), (0, 0))
+        self.assertEqual(
+            json.loads(result_path.read_text())["alignment"], {"status": "not_checked"}
+        )
 
     def test_partial_multirank_checkpoint_is_not_reused(self):
         case = dict(
             model="llama3",
             cards=2,
-            args=dict(save="x", num_iteration=1, save_interval=1),
+            first_step=1,
+            last_step=1,
+            args=dict(
+                save="@CKPT_ROOT_DIR@/save/llama3/no_resume",
+                num_iteration=1,
+                save_interval=1,
+            ),
         )
-        step = self.root / "checkpoints/checkpoint_step_000001"
+        step = self.root / "checkpoints/save/llama3/no_resume/checkpoint_step_000001"
         for rank in range(2):
             part = step / f"rank_{rank:06d}"
             part.mkdir(parents=True)
@@ -131,7 +172,7 @@ class MatrixTests(unittest.TestCase):
         log = self.root / "training.log"
         log.write_text("step 1/1 | train loss 5\n")
         record = dict(
-            status="passed",
+            run_status="passed",
             signature="a",
             attempt=str(self.root),
             checkpoints=runner.saved_artifacts(case, self.root),

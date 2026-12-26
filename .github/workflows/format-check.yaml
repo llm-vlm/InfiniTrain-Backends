@@ -7,22 +7,54 @@ on:
       - '**.md'
       - 'LICENSE'
 
+permissions:
+  contents: read
+
 jobs:
   format-check:
     name: Check Code Format
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python3 -m pip install black==26.10.1 clang-format==16.0.6
+      - run: python3 scripts/format.py --path backends tools scripts --c clang-format --check
 
-    - name: Checkout code
-      uses: actions/checkout@v4
+  common-tests:
+    name: Shared scripts and provider isolation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Prepare CMake, formatter and upstream matrix comparison
+        run: |
+          python3 -m pip install 'cmake>=3.28,<4' clang-format==16.0.6
+          jq --version
+          test -f third_party/InfiniTrain/scripts/test_config.json
+      - run: python3 -B -m unittest discover -s scripts/tests -v
 
-    - name: Install Python dependencies
-      run: |
-        python3 -m pip install black==26.10.1 clang-format==16.0.6 colorama==0.4.6
-
-    - name: Run format check
-      run: |
-        python3 -m unittest discover -s scripts/tests -p 'test_format.py' -v
-        python3 -m unittest discover -s scripts/tests -p 'test_hygon_isolation.py' -v
-        python3 scripts/format.py --path backends scripts --c clang-format --check
-
+  dcu-script-tests:
+    name: DCU scripts (CPU only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install NumPy and CPU PyTorch for freeze and snapshot checks
+        run: |
+          python3 -m pip install numpy
+          python3 -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python3 -c "import torch"
+      - run: python3 -B -m unittest discover -s backends/dcu/scripts/tests -v

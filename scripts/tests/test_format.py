@@ -2,7 +2,9 @@ import contextlib
 import importlib.util
 import io
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -10,14 +12,19 @@ from unittest import mock
 SCRIPT = Path(__file__).resolve().parents[1] / "format.py"
 SPEC = importlib.util.spec_from_file_location("backend_format_runner", SCRIPT)
 formatter = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(formatter)
+with mock.patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
+    SPEC.loader.exec_module(formatter)
+    import lint_common
 
 
 class FormatFileTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
+        root_patch = mock.patch.object(lint_common, "ROOT", self.root)
+        root_patch.start()
+        self.addCleanup(root_patch.stop)
         self.diagnostics = io.StringIO()
         self.output = io.StringIO()
 
@@ -37,6 +44,26 @@ class FormatFileTests(unittest.TestCase):
                     path, check, tools or {"c": "clang-format", "py": "black"}
                 )
         return result, run
+
+    def test_device_suffixes_are_checked_and_fixed(self):
+        tool = shutil.which("clang-format") or shutil.which("clang-format-16")
+        if not tool:
+            self.skipTest("requires clang-format for the device file integration test")
+        for extension in (".hip", ".maca", ".mlu"):
+            with self.subTest(extension=extension):
+                source = self.source("kernel" + extension)
+                source.write_text("int   main( ){return 0;}\n")
+                with contextlib.redirect_stderr(
+                    self.diagnostics
+                ), contextlib.redirect_stdout(self.output):
+                    args = ["--path", str(source), "--c", tool]
+                    self.assertEqual(formatter.main([*args, "--check"]), 1)
+                    self.assertIn(
+                        "clang-format-violations", self.diagnostics.getvalue()
+                    )
+                    self.assertEqual(formatter.main(args), 0)
+                    self.assertEqual(formatter.main([*args, "--check"]), 0)
+                    self.assertIn("return 0;", source.read_text())
 
     def test_black_successful_stderr_is_success(self):
         path = self.source("valid.py")
@@ -148,20 +175,24 @@ class SourceSelectionTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
+        root_patch = mock.patch.object(lint_common, "ROOT", self.root)
+        root_patch.start()
+        self.addCleanup(root_patch.stop)
 
     def test_git_nul_paths_preserve_spaces_and_unicode(self):
         completed = subprocess.CompletedProcess([], 0, " space name.py\0模型.hip\0", "")
         with mock.patch.object(formatter.subprocess, "run", return_value=completed):
             self.assertEqual(
-                formatter.git_added_files(), [Path(" space name.py"), Path("模型.hip")]
+                list(formatter.git_added_files()),
+                [self.root / " space name.py", self.root / "模型.hip"],
             )
 
     def test_git_failure_is_not_an_empty_success(self):
         completed = subprocess.CompletedProcess([], 128, "", "not a git repository")
         with mock.patch.object(formatter.subprocess, "run", return_value=completed):
             with self.assertRaisesRegex(RuntimeError, "status 128"):
-                formatter.git_added_files()
+                list(formatter.git_added_files())
 
     def test_bad_ref_is_reported_without_running_diff(self):
         completed = subprocess.CompletedProcess([], 128, "", "unknown revision")
@@ -169,7 +200,7 @@ class SourceSelectionTests(unittest.TestCase):
             formatter.subprocess, "run", return_value=completed
         ) as run:
             with self.assertRaises(RuntimeError):
-                formatter.git_modified_since_ref("--bad-ref")
+                list(formatter.git_modified_since_ref("--bad-ref"))
         self.assertEqual(run.call_count, 1)
         command = run.call_args.args[0]
         self.assertIn("--end-of-options", command)
@@ -185,9 +216,10 @@ class SourceSelectionTests(unittest.TestCase):
             ],
         ) as run:
             self.assertEqual(
-                formatter.git_modified_since_ref("main"), [Path("new file.cc")]
+                list(formatter.git_modified_since_ref("main")),
+                [self.root / "new file.cc"],
             )
-        self.assertEqual(run.call_args.args[0][2:4], [commit, "HEAD"])
+        self.assertIn(f"{commit}..HEAD", run.call_args.args[0])
 
     def test_directory_walk_failure_propagates(self):
         with mock.patch.object(
@@ -201,7 +233,7 @@ class SourceSelectionTests(unittest.TestCase):
             list(formatter.list_files([self.root / "absent"]))
 
     def test_absolute_and_relative_scope_comparison(self):
-        selected = Path("backends/dcu/src/kernels/cast.hip")
+        selected = self.root / "backends/dcu/src/kernels/cast.hip"
         self.assertTrue(
             formatter.filter_in_path(selected.resolve(), [Path("backends/dcu")])
         )
@@ -214,7 +246,10 @@ class CommandLineTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
+        root_patch = mock.patch.object(lint_common, "ROOT", self.root)
+        root_patch.start()
+        self.addCleanup(root_patch.stop)
         self.stderr = io.StringIO()
         self.stdout = io.StringIO()
 

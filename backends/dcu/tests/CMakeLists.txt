@@ -1,76 +1,24 @@
-if(TARGET test_checkpoint_dcu)
-  set(_trainer_source "${INFINITRAIN_SOURCE_DIR}/tests/checkpoint/test_trainer_state.cc")
-  get_target_property(_checkpoint_sources test_checkpoint_dcu SOURCES)
-  if(_trainer_source IN_LIST _checkpoint_sources)
-    file(READ "${_trainer_source}" _trainer_test)
-    set(_end_read "std::string content((std::istreambuf_iterator<char>(ifs)),\n                      std::istreambuf_iterator<char>());")
-    string(REPLACE "${_end_read}" "${_end_read}\n  ifs.close();" _trainer_fixed "${_trainer_test}")
-    if(NOT _trainer_fixed STREQUAL _trainer_test)
-      set(_trainer_copy "${CMAKE_CURRENT_BINARY_DIR}/test_trainer_state.cc")
-      file(CONFIGURE OUTPUT "${_trainer_copy}" CONTENT "@_trainer_fixed@" @ONLY)
-      list(REMOVE_ITEM _checkpoint_sources "${_trainer_source}")
-      list(APPEND _checkpoint_sources "${_trainer_copy}")
-      set_property(TARGET test_checkpoint_dcu PROPERTY SOURCES "${_checkpoint_sources}")
-    endif()
-  endif()
-endif()
+function(add_dcu_test target_name source)
+  infini_train_add_test(
+    TEST_NAME ${target_name}
+    SOURCES ${source}
+    TEST_MAIN_TARGET infini_train_test_main_dcu
+    LINK_LIBRARIES InfiniTrain::Backend::DCUExecutable
+    LABELS dcu accelerator hardware
+    TEST_TIMEOUT 120
+    BINARY_REGISTRATION RUN_SERIAL SKIP_DEFAULT_FRAMEWORK_LINK
+    ${ARGN})
+  target_include_directories(${target_name} PRIVATE "${INFINITRAIN_SOURCE_DIR}")
+endfunction()
 
-infini_train_add_test(
-  TEST_NAME test_cast_alignment_dcu
-  SOURCES test_cast_alignment.cc
-  TEST_MAIN_TARGET infini_train_test_main_dcu
-  LINK_LIBRARIES InfiniTrain::Backend::DCUExecutable
-  LABELS dcu accelerator hardware
-  TEST_TIMEOUT 120
-  BINARY_REGISTRATION RUN_SERIAL SKIP_DEFAULT_FRAMEWORK_LINK)
-target_include_directories(test_cast_alignment_dcu PRIVATE "${INFINITRAIN_SOURCE_DIR}")
-
-infini_train_add_test(
-  TEST_NAME test_exact_gelu_dcu
-  SOURCES test_exact_gelu.cc
-  TEST_MAIN_TARGET infini_train_test_main_dcu
-  LINK_LIBRARIES InfiniTrain::Backend::DCUExecutable
-  LABELS dcu accelerator hardware
-  TEST_TIMEOUT 120
-  BINARY_REGISTRATION RUN_SERIAL SKIP_DEFAULT_FRAMEWORK_LINK)
-
-target_include_directories(test_exact_gelu_dcu PRIVATE "${INFINITRAIN_SOURCE_DIR}")
-
-infini_train_add_test(
-  TEST_NAME test_comm_dcu
-  SOURCES test_comm.cc
-  TEST_MAIN_TARGET infini_train_test_main_dcu
-  TEST_FILTER "-DcuCommMultiDevice.*"
-  LINK_LIBRARIES InfiniTrain::Backend::DCUExecutable
-  LABELS dcu accelerator hardware
-  TEST_TIMEOUT 120
-  BINARY_REGISTRATION RUN_SERIAL SKIP_DEFAULT_FRAMEWORK_LINK)
-target_include_directories(test_comm_dcu PRIVATE "${INFINITRAIN_SOURCE_DIR}")
-
-set(FM9GV_TEST_SOURCES
-  ../examples/fm9gv/checkpoint_loader.cc
-  ../examples/fm9gv/model.cc
-  ../examples/fm9gv/multimodal_model.cc
-  ../examples/fm9gv/ops.cc
-  ../examples/fm9gv/vision_encoder.cc
-  ../examples/fm9gv/resampler.cc
-  ../examples/fm9gv/resampler_ops.cc
-  ../examples/fm9gv/nncompat/causal_self_attention.cc
-  ../examples/fm9gv/nncompat/mlp.cc
-  ../examples/fm9gv/nncompat/transformer.cc
-  ../examples/fm9gv/nncompat/utils.cc
-  "${INFINITRAIN_SOURCE_DIR}/example/common/utils.cc")
-infini_train_add_test(
-  TEST_NAME test_fm9gv_freeze_dcu
-  SOURCES test_fm9gv_freeze.cc ${FM9GV_TEST_SOURCES}
-  TEST_MAIN_TARGET infini_train_test_main_dcu
-  LINK_LIBRARIES InfiniTrain::Backend::DCUExecutable
-  LABELS dcu accelerator hardware
-  TEST_TIMEOUT 120
-  BINARY_REGISTRATION RUN_SERIAL SKIP_DEFAULT_FRAMEWORK_LINK)
-target_include_directories(test_fm9gv_freeze_dcu PRIVATE
-  "${INFINITRAIN_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../examples"
-  "${CMAKE_CURRENT_SOURCE_DIR}/../examples/fm9gv")
+add_dcu_test(test_cast_alignment_dcu test_cast_alignment.cc)
+add_dcu_test(test_exact_gelu_dcu test_exact_gelu.cc)
+add_dcu_test(test_comm_dcu test_comm.cc TEST_FILTER "-DcuCommMultiDevice.*")
+add_dcu_test(test_topk_nonfinite_dcu tinymixtral_topk_regression.cc)
+add_dcu_test(test_pageable_d2h_dcu test_pageable_d2h.cc)
+add_dcu_test(test_layernorm_mixed_dcu test_layernorm_mixed.cc)
+add_dcu_test(test_indexing_dcu test_indexing.cc)
+add_dcu_test(test_kernel_contracts_dcu test_kernel_contracts.cpp)
 
 add_executable(test_sha256_dcu test_sha256.cc)
 target_include_directories(test_sha256_dcu PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../examples")
@@ -113,50 +61,20 @@ if(INFINITRAIN_DCU_WITH_RCCL)
   endif()
 endif()
 
-infini_train_add_test(
-  TEST_NAME test_topk_nonfinite_dcu
-  SOURCES tinymixtral_topk_regression.cc
-  TEST_MAIN_TARGET infini_train_test_main_dcu
-  LINK_LIBRARIES InfiniTrain::Backend::DCUExecutable
-  LABELS dcu accelerator hardware
-  TEST_TIMEOUT 120
-  BINARY_REGISTRATION RUN_SERIAL SKIP_DEFAULT_FRAMEWORK_LINK)
-target_include_directories(test_topk_nonfinite_dcu PRIVATE "${INFINITRAIN_SOURCE_DIR}")
+if(INFINITRAIN_DCU_BUILD_MODEL_TESTS)
+  infini_train_add_test(
+    TEST_NAME test_fm9gv_freeze_dcu
+    SOURCES test_fm9gv_freeze.cc
+    TEST_MAIN_TARGET infini_train_test_main_dcu
+    LINK_LIBRARIES dcu_fm9gv_model
+    LABELS dcu accelerator hardware model
+    TEST_TIMEOUT 120
+    BINARY_REGISTRATION RUN_SERIAL SKIP_DEFAULT_FRAMEWORK_LINK)
 
-infini_train_add_test(
-  TEST_NAME test_pageable_d2h_dcu
-  SOURCES test_pageable_d2h.cc
-  TEST_MAIN_TARGET infini_train_test_main_dcu
-  LINK_LIBRARIES InfiniTrain::Backend::DCUExecutable
-  LABELS dcu accelerator hardware
-  TEST_TIMEOUT 120
-  BINARY_REGISTRATION RUN_SERIAL SKIP_DEFAULT_FRAMEWORK_LINK)
-target_include_directories(test_pageable_d2h_dcu PRIVATE "${INFINITRAIN_SOURCE_DIR}")
-
-infini_train_add_test(
-  TEST_NAME test_layernorm_mixed_dcu
-  SOURCES test_layernorm_mixed.cc
-  TEST_MAIN_TARGET infini_train_test_main_dcu
-  LINK_LIBRARIES InfiniTrain::Backend::DCUExecutable
-  LABELS dcu accelerator hardware
-  TEST_TIMEOUT 120
-  BINARY_REGISTRATION RUN_SERIAL SKIP_DEFAULT_FRAMEWORK_LINK)
-target_include_directories(test_layernorm_mixed_dcu PRIVATE "${INFINITRAIN_SOURCE_DIR}")
-
-infini_train_add_test(
-  TEST_NAME test_indexing_dcu
-  SOURCES test_indexing.cc
-  TEST_MAIN_TARGET infini_train_test_main_dcu
-  LINK_LIBRARIES InfiniTrain::Backend::DCUExecutable
-  LABELS dcu accelerator hardware
-  TEST_TIMEOUT 120
-  BINARY_REGISTRATION RUN_SERIAL SKIP_DEFAULT_FRAMEWORK_LINK)
-target_include_directories(test_indexing_dcu PRIVATE "${INFINITRAIN_SOURCE_DIR}")
-
-if(INFINITRAIN_BACKENDS_BUILD_EXAMPLES)
+  find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
   add_test(NAME test_fm9gv_sample_dcu
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_fm9gv_sample.py"
             $<TARGET_FILE:dcu_fm9gv_multimodal_alignment>)
   set_tests_properties(test_fm9gv_sample_dcu PROPERTIES
-    LABELS "dcu;accelerator;hardware" TIMEOUT 180 RUN_SERIAL TRUE)
+    LABELS "dcu;accelerator;hardware;model" TIMEOUT 180 RUN_SERIAL TRUE)
 endif()

@@ -2,8 +2,8 @@
 
 硬件测试结果和运行命令见[验收与复现](VALIDATION.md)。
 
-本分支为 `feat/hygon-backend`，只包含 Hygon provider。构建选择器推荐 `hygon`，
-兼容 `dcu`；运行时设备名、目录和 C++ 符号保持 `dcu`。第三方框架保持原样。
+在独立的构建目录中设置 `-DINFINITRAIN_BACKEND=hygon` 或 `-DINFINITRAIN_BACKEND=dcu`。
+运行时设备名、目录和 C++ 符号均为 `dcu`。MACA 使用自己的构建目录和 SDK，参见 [MACA 指南](../maca/README.zh-CN.md)。
 
 此目录将 [InfiniTrain PR #241](https://github.com/InfiniTensor/InfiniTrain/pull/241)
 的 HIP runtime、内存池、hipBLAS、算子和 FM9G4B-V 示例迁出主工程。
@@ -17,7 +17,7 @@
 已记录的构建与训练验收环境使用 DTK 26.04.1。其他 DTK 版本需要单独完成编译和运行验证。
 所有 hipcc、头文件和运行库路径必须来自同一套 SDK。
 
-需要 Linux、CMake >= 3.28、Python >= 3.9（源码校验仅使用标准库）、支持 C++20 的海光 DTK `hipcc`、HIP runtime 和
+需要 Linux、CMake >= 3.28、支持 C++20 的海光 DTK `hipcc`、HIP runtime 和
 hipBLAS、hipCUB，以及 InfiniTrain 的 CPU 构建依赖。多卡通信另需 DTK 配套 RCCL。
 编译器所用的标准库必须实现原生 C++20 `<format>`；使用 libstdc++ 时需 GCC 13+
 （参见 [GCC 实现状态](https://gcc.gnu.org/onlinedocs/libstdc++/manual/status.html#status.iso.2020)）。
@@ -25,7 +25,7 @@ CMake 会检查此能力，原分支根目录中的不完整格式化替代头�
 不使用主仓库 `USE_DCU` 编译路径，也不需要修改第三方源码。
 
 InfiniTrain、DCU 后端和训练可执行程序均使用 C++/HIP C++，不链接 LibTorch。
-固定源码校验需要 Python 3.9 或更高版本。权重转换和验收建议使用 Python 3.10 或更高版本。
+固定源码校验与可选模型测试需要 Python 3.9 或更高版本。权重转换和验收建议使用 Python 3.10 或更高版本。
 已有转换权重与输入时，可直接运行 C++ 程序。FM9G4B-V 的 `process` 模式和
 LLaMA 3 的双卡 TP 启动脚本使用 PyTorch 的分布式启动器，训练进程仍执行 C++ 程序。
 
@@ -43,12 +43,18 @@ cmake -S . -B build-dcu \
   -DCMAKE_BUILD_TYPE=Release \
   -DUSE_CUDA=OFF \
   -DDCU_ARCH=gfx936 \
+  -DINFINITRAIN_STRICT_PIN=ON \
+  -DINFINITRAIN_DCU_BUILD_MODEL_TESTS=ON \
   -DINFINITRAIN_DCU_WITH_RCCL=OFF \
   -DINFINITRAIN_BACKENDS_BUILD_EXAMPLES=ON \
   -DBUILD_TEST=ON
 cmake --build build-dcu -j 16
 ctest --test-dir build-dcu -L dcu --output-on-failure
 ```
+
+联调时可跳过 bootstrap，用 `-DINFINITRAIN_SOURCE_DIR=/path/to/InfiniTrain` 指定本地框架，并使用默认的 `INFINITRAIN_STRICT_PIN=OFF`。配置会检查 PrivateUse1 接口头文件，并提示 Git 版本差异和本地修改。切换到发布或离线验收时请打开严格校验。
+
+只运行基础测试时，设置 `BUILD_TEST=ON`、`INFINITRAIN_BACKENDS_BUILD_EXAMPLES=OFF`，保留默认的 `INFINITRAIN_DCU_BUILD_MODEL_TESTS=OFF`。此时不会编译 FM9GV 模型。显式开启模型测试后，冻结和样本检查复用示例的模型库，可单独用 `ctest --test-dir build-dcu -L model` 运行。公共 checkpoint 测试直接编译框架原文件，CTest 为该测试将 `TMPDIR` 设为 `/tmp`。如构建位于网络文件系统，可用 `-DINFINITRAIN_DCU_CHECKPOINT_TMPDIR=/local/scratch` 指定已有的本地可写目录。
 
 DTK 的间接动态库依赖也必须完整安装。实测容器的 HIP runtime 需要
 `libmsgpackc.so.2`，须由配套系统包或 DTK 容器提供；可用 `ldd build-dcu/fm9gv`
@@ -92,7 +98,7 @@ GPT-2 和 LLaMA 3 直接编译 v0.7.0 的示例代码。TinyMixtral 复用固定
 没有改写 `third_party/InfiniTrain`。
 
 ```bash
-cmake -S . -B build-dcu -DINFINITRAIN_BACKENDS_BUILD_EXAMPLES=ON
+cmake -S . -B build-dcu -DINFINITRAIN_BACKEND=hygon -DINFINITRAIN_BACKENDS_BUILD_EXAMPLES=ON
 cmake --build build-dcu --target dcu_gpt2 dcu_llama3 dcu_mixtral -j 16
 bash backends/dcu/scripts/run_transformer_example_smoke.sh \
   build-dcu build-dcu/model-smoke-data
@@ -124,10 +130,9 @@ InfiniTrain 固定为 v0.7.0 的 `c90338ceb2dc528816bf78c422f1f5483f2be1ae`，
 DCU 代码来自 PR 的 `8d50a667a400c03f0e72f7c68d5cea78653fc997`。bootstrap 脚本
 根据 `third_party/InfiniTrain.version` 获取固定版本，并通过 HTTPS 初始化依赖。
 包含完整第三方源码的离线发布包可直接构建；bootstrap 检测到已随包提供的框架与
-四个依赖源码时不会下载。CMake 配置和 bootstrap 均通过
+四个依赖源码时不会下载。CMake 严格模式和 bootstrap 均通过
 `scripts/verify_pinned_infinitrain.py` 检查固定 SHA、框架完整源码树摘要和 CMake
-版本声明；Git checkout 还必须无未提交修改。自选 `INFINITRAIN_SOURCE_DIR` 同样必须
-符合此固定版本，只有 `VERSION 0.7.0` 而提交或源码不同也会被拒绝。
+版本声明；Git checkout 还必须无未提交修改。严格模式同样校验自选 `INFINITRAIN_SOURCE_DIR`，仅声明 `VERSION 0.7.0` 的不同源码会被拒绝。
 这也支持“InfiniTrain 是 Git checkout、依赖是已解包源码”的混合目录：脚本先校验
 固定依赖的文件树，再复用原目录；仅对空目录或正常 Git 子模块执行初始化。
 离线源码校验使用 Python 3 标准库，无需 PyTorch。校验不通过时保留目录并退出。

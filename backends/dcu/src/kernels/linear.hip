@@ -1,4 +1,7 @@
+#include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <vector>
@@ -23,31 +26,70 @@ struct LinearGradFlags {
     bool weight = false;
     bool bias = false;
 };
+
+void CheckGemmOperand(const Tensor &input, const Tensor &other) {
+    CHECK(input.GetDevice() == other.GetDevice()) << "GEMM operands must be on the same device";
+    CHECK(input.Dtype() == other.Dtype()) << "GEMM operands must have the same dtype";
+    CHECK(input.Dtype() == DataType::kFLOAT32 || input.Dtype() == DataType::kBFLOAT16) << "Unsupported GEMM dtype";
+}
+
+struct MatmulShape {
+    int64_t m, k, n, bs;
+};
+
+MatmulShape CheckMatmulShape(const std::vector<int64_t> &lhs, const std::vector<int64_t> &rhs,
+                             const std::vector<int64_t> *grad = nullptr) {
+    const size_t rank = lhs.size();
+    CHECK_GE(rank, 2);
+    CHECK_EQ(rank, rhs.size());
+    if (grad) {
+        CHECK_EQ(rank, grad->size());
+    }
+    constexpr int64_t limit = std::numeric_limits<int>::max();
+    int64_t batch = 1;
+    for (size_t i = 0; i < rank - 2; ++i) {
+        CHECK_EQ(lhs[i], rhs[i]) << "Batch dims must match";
+        if (grad) {
+            CHECK_EQ(lhs[i], (*grad)[i]) << "Matmul gradient batch mismatch";
+        }
+        CHECK_GE(lhs[i], 0);
+        CHECK_LE(lhs[i], limit);
+        batch *= lhs[i];
+        CHECK_LE(batch, limit) << "Matmul exceeds tensor size limit";
+    }
+    const int64_t m = lhs[rank - 2], k = lhs.back(), n = rhs.back();
+    CHECK_EQ(k, rhs[rank - 2]);
+    if (grad) {
+        CHECK_EQ(m, (*grad)[rank - 2]) << "Matmul gradient row mismatch";
+        CHECK_EQ(n, grad->back()) << "Matmul gradient column mismatch";
+    }
+    for (int64_t dim : {m, k, n}) {
+        CHECK_GE(dim, 0);
+        CHECK_LE(dim, limit);
+    }
+    CHECK_LE(batch * m, limit) << "Matmul exceeds tensor size limit";
+    CHECK_LE(batch * k, limit) << "Matmul exceeds tensor size limit";
+    CHECK_LE(batch * m * k, limit) << "Matmul exceeds tensor size limit";
+    CHECK_LE(batch * k * n, limit) << "Matmul exceeds tensor size limit";
+    CHECK_LE(batch * m * n, limit) << "Matmul exceeds tensor size limit";
+    return {m, k, n, batch};
+}
 }
 
 std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &other) {
-    const auto &input_dims = input->Dims();
-    const auto &other_dims = other->Dims();
-
-    CHECK_GE(input_dims.size(), 2);
-    CHECK_GE(other_dims.size(), 2);
-    CHECK_EQ(input_dims.size(), other_dims.size());
-
-    const int64_t m = input_dims[input_dims.size() - 2];
-    const int64_t k = input_dims[input_dims.size() - 1];
-    CHECK_EQ(k, other_dims[other_dims.size() - 2]);
-    const int64_t n = other_dims[other_dims.size() - 1];
-
-    const int64_t bs
-        = std::accumulate(input_dims.rbegin() + 2, input_dims.rend(), int64_t{1}, std::multiplies<int64_t>{});
-    for (int64_t i = 0; i < input_dims.size() - 2; ++i) {
-        CHECK_EQ(input_dims[i], other_dims[i]) << "Batch dims must match";
-    }
-
+    CheckGemmOperand(*input, *other);
+    const auto [m, k, n, bs] = CheckMatmulShape(input->Dims(), other->Dims());
     auto dtype = input->Dtype();
-    std::vector<int64_t> output_dims = input_dims;
-    output_dims[output_dims.size() - 1] = n;
+    auto output_dims = input->Dims();
+    output_dims.back() = n;
     auto output = std::make_shared<Tensor>(output_dims, dtype, input->GetDevice());
+    if (output->NumElements() == 0) {
+        return output;
+    }
+    if (k == 0) {
+        output->Fill(0.0);
+        return output;
+    }
 
     auto device = input->GetDevice();
     const float alpha = 1.0f, beta = 0.0f;
@@ -80,123 +122,25 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input, cons
     return output;
 }
 
-std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
-MatmulBackward(const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &other,
-               const std::shared_ptr<Tensor> &grad_output) {
-
-    auto input_dtype = input->Dtype();
-    auto other_dtype = other->Dtype();
-    auto grad_output_dtype = grad_output->Dtype();
-    DataType compute_dtype = PromoteDataTypes(input_dtype, other_dtype);
-
-    auto input_promoted = input_dtype == compute_dtype ? input : std::make_shared<Tensor>(input->To(compute_dtype));
-    auto other_promoted = other_dtype == compute_dtype ? other : std::make_shared<Tensor>(other->To(compute_dtype));
-    auto grad_output_promoted
-        = grad_output_dtype == compute_dtype ? grad_output : std::make_shared<Tensor>(grad_output->To(compute_dtype));
-
-    const auto &input_dims = input->Dims();
-    const auto &other_dims = other->Dims();
-    const auto &grad_output_dims = grad_output->Dims();
-
-    CHECK_GE(input_dims.size(), 2);
-    CHECK_EQ(input_dims.size(), other_dims.size());
-    CHECK_EQ(input_dims.size(), grad_output_dims.size());
-
-    const int64_t m = input_dims[input_dims.size() - 2];
-    const int64_t k = input_dims[input_dims.size() - 1];
-    const int64_t n = other_dims[other_dims.size() - 1];
-    CHECK_EQ(k, other_dims[other_dims.size() - 2]);
-    CHECK_EQ(m, grad_output_dims[grad_output_dims.size() - 2]);
-    CHECK_EQ(n, grad_output_dims[grad_output_dims.size() - 1]);
-
-    const int64_t bs
-        = std::accumulate(input_dims.rbegin() + 2, input_dims.rend(), int64_t{1}, std::multiplies<int64_t>{});
-    for (int64_t i = 0; i < input_dims.size() - 2; ++i) {
-        CHECK_EQ(input_dims[i], other_dims[i]) << "Batch dims must match";
-        CHECK_EQ(input_dims[i], grad_output_dims[i]) << "Batch dims must match";
-    }
-
-    auto output_dtype = (compute_dtype == DataType::kBFLOAT16) ? DataType::kFLOAT32 : compute_dtype;
-    auto grad_input = std::make_shared<Tensor>(input_dims, output_dtype, grad_output->GetDevice());
-    auto grad_other = std::make_shared<Tensor>(other_dims, output_dtype, grad_output->GetDevice());
-
-    auto device = input_promoted->GetDevice();
-    const float alpha = 1.0f, beta = 0.0f;
-    hipblasHandle_t handle = dynamic_cast<infini_train::core::dcu::DcuBlasHandle *>(
-                                 infini_train::core::GetDeviceGuardImpl(device.type())->GetBlasHandle(device))
-                                 ->hipblas_handle();
-
-    {
-        const int lda = n, ldb = n, ldc = k;
-        const int64_t stride_a = k * n;
-        const int64_t stride_b = n * m;
-        const int64_t stride_c = m * k;
-        switch (compute_dtype) {
-            DISPATCH_CASE(
-                WRAP(HIPBLAS_CHECK(hipblasGemmStridedBatchedEx(
-                    handle, HIPBLAS_OP_T, HIPBLAS_OP_N, k, m, n, &alpha, other_promoted->DataPtr(), HIPBLAS_R_32F, lda,
-                    stride_a, grad_output_promoted->DataPtr(), HIPBLAS_R_32F, ldb, stride_b, &beta,
-                    grad_input->DataPtr(), HIPBLAS_R_32F, ldc, stride_c, bs, HIPBLAS_R_32F, HIPBLAS_GEMM_DEFAULT));),
-                DataType::kFLOAT32)
-            DISPATCH_CASE(
-                WRAP(HIPBLAS_CHECK(hipblasGemmStridedBatchedEx(
-                    handle, HIPBLAS_OP_T, HIPBLAS_OP_N, k, m, n, &alpha, other_promoted->DataPtr(), HIPBLAS_R_16B, lda,
-                    stride_a, grad_output_promoted->DataPtr(), HIPBLAS_R_16B, ldb, stride_b, &beta,
-                    grad_input->DataPtr(), HIPBLAS_R_32F, ldc, stride_c, bs, HIPBLAS_R_32F, HIPBLAS_GEMM_DEFAULT));),
-                DataType::kBFLOAT16)
-        }
-    }
-
-    {
-        const int lda = n, ldb = k, ldc = n;
-        const int64_t stride_a = n * m;
-        const int64_t stride_b = k * m;
-        const int64_t stride_c = n * k;
-        switch (compute_dtype) {
-            DISPATCH_CASE(
-                WRAP(HIPBLAS_CHECK(hipblasGemmStridedBatchedEx(
-                    handle, HIPBLAS_OP_N, HIPBLAS_OP_T, n, k, m, &alpha, grad_output_promoted->DataPtr(), HIPBLAS_R_32F,
-                    lda, stride_a, input_promoted->DataPtr(), HIPBLAS_R_32F, ldb, stride_b, &beta,
-                    grad_other->DataPtr(), HIPBLAS_R_32F, ldc, stride_c, bs, HIPBLAS_R_32F, HIPBLAS_GEMM_DEFAULT));),
-                DataType::kFLOAT32)
-            DISPATCH_CASE(
-                WRAP(HIPBLAS_CHECK(hipblasGemmStridedBatchedEx(
-                    handle, HIPBLAS_OP_N, HIPBLAS_OP_T, n, k, m, &alpha, grad_output_promoted->DataPtr(), HIPBLAS_R_16B,
-                    lda, stride_a, input_promoted->DataPtr(), HIPBLAS_R_16B, ldb, stride_b, &beta,
-                    grad_other->DataPtr(), HIPBLAS_R_32F, ldc, stride_c, bs, HIPBLAS_R_32F, HIPBLAS_GEMM_DEFAULT));),
-                DataType::kBFLOAT16)
-        }
-    }
-
-    return {grad_input, grad_other};
-}
-
 std::shared_ptr<Tensor> MatmulBackwardInput(const std::shared_ptr<Tensor> &other,
                                             const std::shared_ptr<Tensor> &grad_output,
                                             const std::vector<int64_t> &input_dims) {
-    const auto &other_dims = other->Dims();
-    const auto &grad_output_dims = grad_output->Dims();
-
-    CHECK_GE(other_dims.size(), 2);
-    CHECK_EQ(other_dims.size(), grad_output_dims.size());
-
-    const int64_t m = grad_output_dims[grad_output_dims.size() - 2];
-    const int64_t k = other_dims[other_dims.size() - 2];
-    const int64_t n = other_dims[other_dims.size() - 1];
-    CHECK_EQ(n, grad_output_dims[grad_output_dims.size() - 1]);
-
-    const int64_t bs = std::accumulate(grad_output_dims.rbegin() + 2, grad_output_dims.rend(), int64_t{1},
-                                       std::multiplies<int64_t>{});
-    for (int64_t i = 0; i < static_cast<int64_t>(grad_output_dims.size()) - 2; ++i) {
-        CHECK_EQ(grad_output_dims[i], other_dims[i]) << "Batch dims must match";
-    }
-
+    CHECK(other->GetDevice() == grad_output->GetDevice()) << "Matmul gradient must be on the operand device";
+    const auto [m, k, n, bs] = CheckMatmulShape(input_dims, other->Dims(), &grad_output->Dims());
     auto compute_dtype = other->Dtype();
+    CHECK(compute_dtype == DataType::kFLOAT32 || compute_dtype == DataType::kBFLOAT16);
+    auto output_dtype = (compute_dtype == DataType::kBFLOAT16) ? DataType::kFLOAT32 : compute_dtype;
+    auto grad_input = std::make_shared<Tensor>(input_dims, output_dtype, grad_output->GetDevice());
+    if (grad_input->NumElements() == 0) {
+        return grad_input;
+    }
+    if (n == 0) {
+        grad_input->Fill(0.0);
+        return grad_input;
+    }
     auto grad_output_dtype = grad_output->Dtype();
     auto grad_output_promoted
         = grad_output_dtype == compute_dtype ? grad_output : std::make_shared<Tensor>(grad_output->To(compute_dtype));
-    auto output_dtype = (compute_dtype == DataType::kBFLOAT16) ? DataType::kFLOAT32 : compute_dtype;
-    auto grad_input = std::make_shared<Tensor>(input_dims, output_dtype, grad_output->GetDevice());
 
     auto device = grad_output->GetDevice();
     hipblasHandle_t handle = dynamic_cast<infini_train::core::dcu::DcuBlasHandle *>(
@@ -229,31 +173,22 @@ std::shared_ptr<Tensor> MatmulBackwardInput(const std::shared_ptr<Tensor> &other
 std::shared_ptr<Tensor> MatmulBackwardOther(const std::shared_ptr<Tensor> &input,
                                             const std::shared_ptr<Tensor> &grad_output,
                                             const std::vector<int64_t> &other_dims) {
-    const auto &input_dims = input->Dims();
-    const auto &grad_output_dims = grad_output->Dims();
-
-    CHECK_GE(input_dims.size(), 2);
-    CHECK_EQ(input_dims.size(), grad_output_dims.size());
-
-    const int64_t m = input_dims[input_dims.size() - 2];
-    const int64_t k = input_dims[input_dims.size() - 1];
-    const int64_t n = grad_output_dims[grad_output_dims.size() - 1];
-    CHECK_EQ(m, grad_output_dims[grad_output_dims.size() - 2]);
-    CHECK_EQ(k, other_dims[other_dims.size() - 2]);
-
-    const int64_t bs
-        = std::accumulate(input_dims.rbegin() + 2, input_dims.rend(), int64_t{1}, std::multiplies<int64_t>{});
-    for (int64_t i = 0; i < static_cast<int64_t>(input_dims.size()) - 2; ++i) {
-        CHECK_EQ(input_dims[i], grad_output_dims[i]) << "Batch dims must match";
-        CHECK_EQ(input_dims[i], other_dims[i]) << "Batch dims must match";
-    }
-
+    CHECK(input->GetDevice() == grad_output->GetDevice()) << "Matmul gradient must be on the operand device";
+    const auto [m, k, n, bs] = CheckMatmulShape(input->Dims(), other_dims, &grad_output->Dims());
     auto compute_dtype = input->Dtype();
+    CHECK(compute_dtype == DataType::kFLOAT32 || compute_dtype == DataType::kBFLOAT16);
+    auto output_dtype = (compute_dtype == DataType::kBFLOAT16) ? DataType::kFLOAT32 : compute_dtype;
+    auto grad_other = std::make_shared<Tensor>(other_dims, output_dtype, grad_output->GetDevice());
+    if (grad_other->NumElements() == 0) {
+        return grad_other;
+    }
+    if (m == 0) {
+        grad_other->Fill(0.0);
+        return grad_other;
+    }
     auto grad_output_dtype = grad_output->Dtype();
     auto grad_output_promoted
         = grad_output_dtype == compute_dtype ? grad_output : std::make_shared<Tensor>(grad_output->To(compute_dtype));
-    auto output_dtype = (compute_dtype == DataType::kBFLOAT16) ? DataType::kFLOAT32 : compute_dtype;
-    auto grad_other = std::make_shared<Tensor>(other_dims, output_dtype, grad_output->GetDevice());
 
     auto device = grad_output->GetDevice();
     hipblasHandle_t handle = dynamic_cast<infini_train::core::dcu::DcuBlasHandle *>(
@@ -294,7 +229,10 @@ template <typename T> __global__ void BiasCopyKernel(T *output, const T *bias, i
 
 std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &weight,
                                       bool transpose, const std::shared_ptr<Tensor> &bias) {
-
+    CheckGemmOperand(*input, *weight);
+    if (bias) {
+        CheckGemmOperand(*input, *bias);
+    }
     const auto &input_dims = input->Dims();
     CHECK_GE(input_dims.size(), 2);
     const int64_t bs
@@ -388,6 +326,8 @@ LinearBackward(const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tenso
     const auto compute_grad_input = grad_flags.input;
     const auto compute_grad_weight = grad_flags.weight;
     const auto compute_grad_bias = grad_flags.bias;
+    CHECK(!input || input->GetDevice() == grad_output->GetDevice());
+    CHECK(!weight || weight->GetDevice() == grad_output->GetDevice());
 
     CHECK_GE(input_dims.size(), 2);
     const int64_t bs

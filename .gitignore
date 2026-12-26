@@ -1,6 +1,4 @@
-/build/
-/build-*/
-/infinitrain-dcu-validation-assets/
+/build*/
 /cmake-build-*/
 /.cache/
 /.vscode/
@@ -9,5 +7,6 @@
 *.log
 *.report.rank*
 *.records.log.rank*
+/infinitrain-dcu-validation-assets/
 __pycache__/
 *.py[cod]

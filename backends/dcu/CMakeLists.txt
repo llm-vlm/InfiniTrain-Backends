@@ -1,4 +1,8 @@
 option(INFINITRAIN_DCU_WITH_RCCL "Enable RCCL distributed collectives" OFF)
+option(INFINITRAIN_DCU_BUILD_MODEL_TESTS "Build the FM9GV integration tests" OFF)
+if(INFINITRAIN_DCU_BUILD_MODEL_TESTS AND NOT BUILD_TEST)
+  message(FATAL_ERROR "INFINITRAIN_DCU_BUILD_MODEL_TESTS requires BUILD_TEST=ON")
+endif()
 
 include(CheckCXXSourceCompiles)
 check_cxx_source_compiles(
@@ -71,6 +75,9 @@ target_link_libraries(infini_train_backend_dcu_executable INTERFACE
   infini_train infini_train_cpu_kernels infini_train_backend_dcu
   "-Wl,--no-whole-archive" "-Wl,--end-group")
 
+if(INFINITRAIN_BACKENDS_BUILD_EXAMPLES OR INFINITRAIN_DCU_BUILD_MODEL_TESTS)
+  add_subdirectory(examples)
+endif()
 if(BUILD_TEST)
   if(NOT COMMAND infini_train_add_privateuse1_test_suites)
     message(FATAL_ERROR "InfiniTrain must provide the PrivateUse1 test suites. Use the pinned revision.")
@@ -83,9 +90,12 @@ if(BUILD_TEST)
       BACKEND_HEADER "infini_train_dcu/backend.h"
       BACKEND_REGISTRAR infini_train::dcu::RegisterBackend
       TEST_TIMEOUT 300 RUN_SERIAL)
+    if(TEST test_checkpoint_dcu)
+      set(INFINITRAIN_DCU_CHECKPOINT_TMPDIR "/tmp" CACHE PATH
+        "Local scratch directory for checkpoint tests when the build uses NFS")
+      set_property(TEST test_checkpoint_dcu APPEND PROPERTY ENVIRONMENT_MODIFICATION
+        "TMPDIR=set:${INFINITRAIN_DCU_CHECKPOINT_TMPDIR}")
+    endif()
     add_subdirectory(tests)
   endblock()
-endif()
-if(INFINITRAIN_BACKENDS_BUILD_EXAMPLES)
-  add_subdirectory(examples)
 endif()

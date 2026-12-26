@@ -16,8 +16,6 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
-from torchvision import transforms
-from transformers import AutoConfig, AutoModel, AutoTokenizer
 
 MAGIC = b"FM9MM001"
 VPM_MAGIC = b"FM9VP001"
@@ -86,6 +84,8 @@ def build_adamw(
 
 
 def build_transform():
+    from torchvision import transforms
+
     return transforms.Compose(
         [
             transforms.ToTensor(),
@@ -378,6 +378,7 @@ def parse_arguments(argv=None):
 
 def main():
     args = parse_arguments()
+    from transformers import AutoConfig, AutoModel, AutoTokenizer
 
     rank = int(os.environ.get("RANK", "0"))
     world_size = int(os.environ.get("WORLD_SIZE", "1"))

@@ -1,4 +1,8 @@
-# 海光 BW1000 迁移复测 · 2026-12-18
+# 海光 BW1000 验收与复现
+
+当前 PR 的测试结果见 [PR #8 测试评论](https://github.com/InfiniTensor/InfiniTrain-Backends/pull/8#issuecomment-7833685126)。下方保留迁移基线用于对照，复现命令采用当前构建选项。
+
+## 迁移基线（2026-12-18）
 
 在单机八卡 BW1000 上，独立的 `backends/dcu` 已完成两套 Release 构建、四类训练示例与 PyTorch 对照。下表列出本次实测值。GPT-2 和 LLaMA 3 的误差只覆盖首批输入。所有比较均沿用既有门限。
 
@@ -12,7 +16,7 @@
 
 ## 验收环境与范围
 
-- 使用本地工作树导出的独立源码和四份锁定依赖，在新的 Linux 构建目录编译。InfiniTrain v0.7.0 固定为 `c90338ceb2dc528816bf78c422f1f5483f2be1ae`。校验了 373 个框架文件以及 Eigen、gflags、glog、googletest 的源码摘要。测试用的 NFS 兼容副本只在构建目录中生成。
+- 使用本地工作树导出的独立源码和四份锁定依赖，在新的 Linux 构建目录编译。InfiniTrain v0.7.0 固定为 `c90338ceb2dc528816bf78c422f1f5483f2be1ae`。校验了 373 个框架文件以及 Eigen、gflags、glog、googletest 的源码摘要。该轮曾在构建目录使用 NFS 兼容副本。当前版本直接编译公共 checkpoint 测试，由 CTest 指定本地临时目录。
 - DTK 26.04.1，目标 `gfx936`，Clang 17、GCC 13.3、CMake 3.29.0。对照环境为 Python 3.10.12、PyTorch 2.10.0+das.opt1.dtk2604、torchvision 0.25.0+das185.dtk2604、Transformers 4.44.2 和 NumPy 1.25.0。容器还需能加载 `libmsgpackc.so.2`。模型和 SDK 单独提供。
 - CTest RCCL 关闭时 19/19、开启 RCCL 和八卡测试时 24/24，含双卡和八卡单进程与多进程通信。通用脚本 64/64、后端脚本 97/97。clang-format 16.0.6 和 Black 26.10.1 检查通过。构建日志报告了 DTK 编译警告。
 
@@ -28,7 +32,7 @@ BF16 路径中，框架在调用梯度累加钩子之前会报告 FP32 与 BF16 
 
 ## 环境与构建
 
-以下命令在仓库根目录的同一个 Bash 会话运行。完整硬件回归需要八张 BW1000。先设置 `DTK_PATH`，安装配套运行库和模型对照依赖。
+以下命令在仓库根目录的同一个 Bash 会话运行。完整硬件回归需要八张 BW1000。先设置 `DTK_PATH`，安装配套运行库和模型对照依赖。公共脚本套件还需 jq 和 clang-format 16，参见[无卡回归](../../scripts/README.md#无卡回归与硬件验收)。
 
 ```bash
 set -eo pipefail
@@ -61,6 +65,7 @@ for kind in off on; do
   dir="$WORK/build-$kind"
   cmake -S . -B "$dir" -DINFINITRAIN_BACKEND=hygon \
     -DDCU_PATH="$DTK_PATH" -DDCU_ARCH=gfx936 "${options[@]}" \
+    -DINFINITRAIN_STRICT_PIN=ON -DINFINITRAIN_DCU_BUILD_MODEL_TESTS=ON \
     -DINFINITRAIN_BACKENDS_BUILD_EXAMPLES=ON -DUSE_CUDA=OFF \
     -DBUILD_TEST=ON -DCMAKE_BUILD_TYPE=Release
   cmake --build "$dir" -j 8
@@ -111,6 +116,8 @@ args=(--build "$BUILD_DIR" --assets "$WORK/assets.json" --cards 1 --devices 0
 python3 -B "$S/run_hygon_matrix.py" "${args[@]}"
 python3 -B "$S/run_hygon_matrix.py" "${args[@]}" --resume
 ```
+
+矩阵由 [公共运行器](../../scripts/training/runner.py) 展开，DCU 入口负责设备探测和进程环境。每项 `result.json` 的 `run_status` 表示进程、Loss 轨迹和产物检查结果。未提供参考日志时，`alignment.status` 为 `not_checked`。有同一配置的独立参考日志时，在上面的末条命令追加 `--reference-dir "$WORK/reference-logs"`。参考文件按 `<组>/<模型>_<用例 ID>.log` 存放，例如 `basic/gpt2_1_bfloat16.log`。运行器在复用结果时也重新对照每一步的 Loss。默认绝对误差上限为 FP32 `1e-5`、BF16 `1e-2`，可分别用 `--threshold-fp32` 和 `--threshold-bf16` 调整。缺失、重复、非有限或超差的参考值会使数值验收失败，命令返回非零。
 
 ## TinyMixtral
 
